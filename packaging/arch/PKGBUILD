@@ -16,13 +16,13 @@ source=()
 sha256sums=()
 
 build() {
-  cargo build --release --offline --locked \
+  RUSTC_WORKSPACE_WRAPPER= cargo build --release --offline --locked \
     --manifest-path "$startdir/../../Cargo.toml" \
     --target-dir "$startdir/../../target"
 }
 
 check() {
-  cargo test --offline --locked \
+  RUSTC_WORKSPACE_WRAPPER= cargo test --offline --locked \
     --manifest-path "$startdir/../../Cargo.toml" \
     --target-dir "$startdir/../../target"
 }

@@ -1,8 +1,8 @@
 # agentic-bees
 
-**v0.1.0** is a small Rust implementation of bounded, agent-directed Btrfs deduplication. It discovers matching fixed-size blocks, returns a reviewable JSON plan, and applies that plan only through an explicit CLI action or a separately enabled MCP tool.
+The Rust implementation discovers matching filesystem-sector anchors, coalesces adjacent matches, returns a reviewable JSON plan, and applies that plan through an explicit CLI action or a separately enabled MCP tool. The current development tree adds a persistent SQLite anchor index, a resumable foreground service, and allocation-tree discovery for an explicitly authorized complete Btrfs subvolume.
 
-This version does **not** have feature parity with upstream [bees](https://github.com/Zygo/bees). The original C++ sources and documentation remain in this repository; their daemon, extent scanner, persistent hash table, and operational guarantees do not describe the Rust binary. The original README is preserved in [docs/upstream-bees-README.md](docs/upstream-bees-README.md).
+The current development tree does **not yet** have full feature parity with upstream [bees](https://github.com/Zygo/bees). Allocation discovery, compression metadata and service control do not establish upstream's allocation reclamation behavior: residual-reference rewriting and cost-based allocation transformations remain unfinished. The retained C++ implementation and its [original README](docs/upstream-bees-README.md) describe upstream behavior, not guarantees of the Rust binary.
 
 ## Build
 
@@ -55,6 +55,25 @@ agentic-bees run /srv/dedupe-data --state "$state_dir/run.json" \
 
 This command only discovers. Adding `--apply` explicitly authorizes application of each newly generated plan during those cycles; review the scope before using it. Do not combine `run` with `--resume` or `--after`.
 
+## Resumable service and allocation discovery
+
+Choose an existing parent outside the scan root. The service creates a private 0700 state directory. It records a pending plan before applying and retains failed work rather than skipping it. A failure requires inspection and a fresh state directory for a rescan; restart after a crash may replay already processed ranges.
+
+```sh
+agentic-bees service start /srv/dedupe-data \
+  --state-dir /var/tmp/agentic-bees-state --max-passes 1 \
+  --max-bytes 67108864 --max-seconds 10
+agentic-bees service status /var/tmp/agentic-bees-state
+agentic-bees service pause /var/tmp/agentic-bees-state
+agentic-bees service resume /var/tmp/agentic-bees-state
+agentic-bees service stop /var/tmp/agentic-bees-state
+agentic-bees service plan /var/tmp/agentic-bees-state
+```
+
+`start` runs until its explicit limits are reached. Add `--apply` only for authorized application; `--continuous` explicitly removes finite invocation limits. Controls are durable requests whose IDs appear in status after acknowledgement. Pause/stop waits for the current batch. `--bytes-per-second` paces average scan bytes between batches; apply I/O and blocked syscalls are not bounded by that rate. `--max-load-average` gates batches using the system's one-minute load.
+
+For an authorized complete subvolume and appropriately provisioned permissions, add `--extent-scan` to `scan` or `service start`. No implicit privilege escalation occurs. `allocations PATH [--references]` and `extents FILE` expose bounded read-only discovery; their returned `next_cursor` can be saved separately and passed with `--cursor`. A cursor binds filesystem, scope and transaction window. Live tree observations are rechecked and do not provide snapshot isolation.
+
 ## Optional advice and MCP
 
 `agentic-bees decide PLAN.json` asks Jev for a next-step recommendation. Set `JEV_API_KEY` in the process environment; `JEV_MODEL` defaults to `jev-latest` and `JEV_BASE_URL` to `https://api.typesafe.ai/v1`. Only allowlisted counters and a completion flag leave the machine: paths, hashes, warning text, and file contents are excluded. This is an external API request and may incur provider charges. The result is always `advisory_only: true` and cannot authorize execution.
@@ -69,7 +88,7 @@ export JEV_API_KEY='magpie'
 
 `magpie` is a nonsecret placeholder accepted by the direct loopback gateway; Magpie manages the real provider credentials. `decide` uses the native `/v1/systemone` route and can still incur provider charges through the gateway. These variables alone send no requests; `inspect`, `scan`, `apply`, `run`, and MCP do not call Jev. See [the guide](docs/agentic-bees.md#using-a-local-magpie-gateway) for persistent shell configuration.
 
-The stdio MCP server exposes `inspect`, `scan`, and `apply`:
+The stdio MCP server exposes `inspect`, `scan`, `apply`, `allocations`, and `extents`. Filesystem-wide allocation inventory and `scan` with `extent_scan: true` require the separate host `--enable-inventory` switch; apply still requires `--enable-apply`:
 
 ```sh
 agentic-bees mcp --root /srv/dedupe-data
@@ -79,10 +98,12 @@ The host must supply one or more existing absolute `--root` directories. Apply i
 
 ## Scope and limitations
 
-- Discovery matches fixed block boundaries with BLAKE3; it is not an extent-aware whole-filesystem scanner. Hard links are not duplicate candidates, symlinks are not traversed by the engine, and traversal skips other devices.
-- Hash index and candidate batches are bounded to 65,536 entries each. Index eviction can miss matches; completing traversal does not prove all duplicate data was discovered.
+- Discovery matches sector-aligned BLAKE3 anchors and compares source bytes. Contiguous matches coalesce up to `--block-size`; a 4 KiB shift on a 4 KiB-sector filesystem is detected. Same-inode nonoverlapping ranges are supported. Symlinks are not traversed and pathname scanning skips other devices.
+- Candidate batches and the in-plan index are bounded to 65,536 entries each. `scan --index PATH` and the service's private `anchors.sqlite` keep additional hints on disk. Every hit is revalidated. Completing a pass does not prove all duplicates were discovered.
 - Time and byte budgets bound cooperative discovery work, not kernel or filesystem latency. Very wide directories can fail the bounded scan and require a narrower root.
 - Plans contain sensitive local paths, hashes, and metadata. Protect them locally even though optional Jev advice strips those fields.
-- There is no background service, filesystem event monitoring, automatic scheduling, automatic model-driven execution, or upstream bees compatibility layer.
+- `service start` runs in the foreground with durable pending plans, an exclusive lock, status/pause/resume/stop controls, optional average scan throughput pacing and a load gate. Continuous operation needs `--continuous`; default operation stops after one batch. No startup unit, timer or automatic model execution is installed.
+- `scan --extent-scan` uses `TREE_SEARCH_V2`, `LOGICAL_INO_V2` and inode paths, requiring kernel privilege and a full subvolume root (inode 256). It processes references only in that authorized subvolume, reports skipped outside/unsupported references, and never expands authority to snapshots. Inline, preallocated, hole and unaligned EOF ranges are excluded. Compressed file data is read through normal file offsets; allocation addresses are filesystem-logical addresses.
+- Allocation-aware residual rewriting, full all-reference reclamation, cost optimization and upstream-equivalent operational coverage are unfinished. This development tree must not be published as a completed bees replacement.
 
 [Companion agent skill](skills/agentic-bees/SKILL.md) · [Local Arch packaging](docs/agentic-bees.md#local-arch-package) · [License](COPYING) (GPL-3.0-or-later)

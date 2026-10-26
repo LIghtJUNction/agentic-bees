@@ -1,6 +1,6 @@
-# agentic-bees v0.1.0 guide
+# agentic-bees development guide
 
-The `agentic-bees` binary is the bounded Rust implementation. The retained upstream C++ code and its [original README](upstream-bees-README.md) describe a different implementation. v0.1.0 does not implement upstream bees parity.
+The Rust development tree adds sector-anchor matching, a persistent SQLite index, a resumable foreground service and optional allocation-tree discovery. The retained upstream C++ code and its [original README](upstream-bees-README.md) describe a different implementation. Full upstream parity is still unfinished; in particular there is no residual-reference rewrite/cost optimizer. The installed v0.1.0 package does not automatically gain the development tree's features. See the [README service examples](../README.md#resumable-service-and-allocation-discovery).
 
 ## Platform and permissions
 
@@ -24,7 +24,11 @@ All operational results are JSON. CLI failures return a nonzero exit status and 
 | `apply PLAN` | Load a saved Plan and attempt each deduplication range. Requires explicit authorization to mutate extent mappings. |
 | `decide PLAN` | Send sanitized aggregate state to Jev and print advisory JSON. Does not execute the recommendation. |
 | `run ROOT --state FILE [OPTIONS]` | Execute a finite sequence of bounded scans, optionally applying each batch with explicit `--apply`. |
-| `mcp --root ROOT [--root OTHER] [--enable-apply]` | Serve the three tools over stdio, with host-defined root and apply permissions. |
+| `service start ROOT --state-dir DIR [--max-passes N] [--continuous] [--apply]` | Foreground service with SQLite hints, durable pending work and explicit limits. |
+| `service status\|pause\|resume\|stop\|plan DIR` | Inspect state, enqueue controls or export the saved Plan. |
+| `allocations PATH [--references]` | Bounded filesystem allocation inventory and optional revalidated backrefs; needs privilege. |
+| `extents FILE` | Read a file's extent mappings and compression metadata; needs privilege. |
+| `mcp --root ROOT [--root OTHER] [--enable-apply] [--enable-inventory]` | Serve five tools with separate host gates for mutation and filesystem inventory. |
 
 Plans and state files, their neighboring lock files, and redirected stdout must live **outside the scanned tree**. Otherwise the scanner can read its own changing output or state. The CLI checks `scan --output`, `scan --resume`, and run state/lock paths and rejects locations inside the scanned root or existing symlink paths. Shell redirection is outside that check, so choose its location explicitly. Create the parent directory first. Plans contain paths, file hashes, identities, warnings, and a retained hash index; treat them as private local data. CLI plan loading is capped at 64 MiB.
 
@@ -35,14 +39,16 @@ Plans and state files, their neighboring lock files, and redirected stdout must 
 | `--max-files` | `10000` | `1..=1000000`, per invocation; directory entries have a separate budget. |
 | `--max-bytes` | `268435456` (256 MiB) | At least `block_size`, at most `1073741824` (1 GiB), per invocation. |
 | `--max-seconds` | `30` | `1..=3600`, cooperative elapsed-time budget. |
-| `--block-size` | `131072` (128 KiB) | `4096..=1048576`, a multiple of 4096 and the filesystem block size. |
+| `--block-size` | `131072` (128 KiB) | Maximum coalesced candidate length, `4096..=1048576`, a multiple of 4096 and filesystem sector size. |
 | `--after` | absent | Absolute traversal cursor inside the root; starts a fresh hash index unless a resume Plan is supplied. Prefer `--resume` for continuation. |
 | `--resume` | absent | Saved full Plan retaining cursor, partial-file state, and hash index. Root, version, and block size must match. |
 | `--output` | absent | Atomically save the full Plan; also print it to stdout. Only available on `scan`. |
+| `--index` | absent | `scan` only: SQLite anchor hints in a private directory outside ROOT. |
+| `--extent-scan` | false | Allocation/backref discovery at a complete authorized subvolume root; requires kernel privilege. |
 
-The scanner visits paths in lexical order and hashes fixed-size file ranges. Only filesystem-block-aligned ranges become candidates; unaligned tail bytes still count toward `bytes_hashed`. Each batch holds at most 65,536 candidates and a retained index of at most 65,536 hash entries; entries can be evicted when the index fills. Directory entries are limited separately and the pending directory frontier is capped at 100,000 paths. Extremely wide or slow directory enumeration can return an error rather than a resumable Plan; select a narrower root.
+The pathname scanner visits paths in lexical order and hashes filesystem-sector anchors (4 KiB on typical Btrfs filesystems). It rereads source bytes and merges contiguous matching anchors up to `--block-size`. Only aligned ranges become candidates; unaligned tail bytes still count toward `bytes_hashed`. Each Plan holds at most 65,536 candidates and 65,536 in-plan hash entries. `scan --index PATH` retains additional anchors in SQLite; the service uses `STATE_DIR/anchors.sqlite` automatically. Index hits always undergo identity and byte checks. Directory entries are limited separately and the pending directory frontier is capped at 100,000 paths. Extremely wide or slow directory enumeration can return an error rather than a resumable Plan; select a narrower root.
 
-These budgets do not interrupt a blocked filesystem call and are not a hard wall-clock service deadline. Traversal skips other devices and does not follow symlinks. Repeated hard links to the same inode are not separate duplicate candidates. Matching fixed boundaries can miss shifted content, and a bounded index can miss older matches. `complete: true` means traversal completed for that pass; warnings or discovery limits can still leave duplicates undiscovered.
+These budgets do not interrupt a blocked filesystem call and are not a hard wall-clock service deadline. Traversal skips other devices and does not follow symlinks. Repeated hard links to the same inode are not separate duplicate candidates. Sector-aligned shifts are supported; shifts smaller than the filesystem sector and index eviction can still miss matches. `complete: true` means traversal completed for that pass; warnings or discovery limits can still leave duplicates undiscovered.
 
 ### Review and resume
 
@@ -154,7 +160,7 @@ agentic-bees mcp --root /srv/dedupe-data
 
 [../examples/mcp.json](../examples/mcp.json) uses the common `mcpServers` configuration shape. Replace the binary/root with paths appropriate to the MCP host and create or select the authorized root first. The server starts no TCP listener. Stdout belongs exclusively to MCP; configure host diagnostics on stderr.
 
-The host can repeat `--root` to grant multiple roots. It can add `--enable-apply` only when mutation within that scope has been authorized. Apply remains listed in read-only mode but every call is denied. Client-declared roots, submitted Plan fields, and tool arguments cannot enable apply or expand the host's roots. Paths must exist, be absolute, and resolve within an allowed root. Submitted plans and resume paths/index entries are reauthorized; the engine also uses beneath-root/no-symlink opens.
+The host can repeat `--root` to grant multiple roots. It can add `--enable-apply` only when mutation within that scope has been authorized. Apply remains listed in read-only mode but every call is denied. Client-declared roots, submitted Plan fields, and tool arguments cannot enable apply or expand the host's roots. Operational paths must exist, be absolute, and resolve within an allowed root. Deleted continuation hints are accepted only as absolute, symlink-free paths within the scan root; they never authorize opening outside it and are revalidated when used. Submitted plans and queued extent paths are reauthorized; the engine also uses beneath-root/no-symlink opens. Filesystem-wide `allocations` and `scan` with `extent_scan: true` require host `--enable-inventory`; a client cannot set that gate. `extents` reports one authorized file's mappings.
 
 Tool argument examples below are argument objects, not full JSON-RPC envelopes:
 
@@ -197,4 +203,8 @@ Build and test use `--offline --locked` and the manifest at `../../Cargo.toml`, 
 
 ## Deliberate limits
 
-There is no extent-aware scanning, upstream persistent on-disk hash database, compression-aware optimization, automatic throttling, filesystem monitoring, include/exclude filters, or equivalent of upstream bees daemon coverage. Bounded JSON resume state is the persistence mechanism for this version. Host root policy limits MCP reach; it is not a general process sandbox. Keep plans local, narrow roots and budgets to the task, review results, and make any mutation decision explicitly.
+The development tree supports `--extent-scan` at a complete authorized subvolume root, using allocation discovery and revalidated file references. It preserves unfinished allocation/task queues in `extent_state`, and reports outside-root, unsupported and empty ranges under its `skipped` counters. Only regular initialized extents with supported encoding are read, through logical file offsets. It excludes inline, preallocated, hole and unaligned EOF ranges, never expands to other subvolumes/snapshots, and uses bounded all-or-error backref/path buffers. Tree searches require kernel privilege; ordinary `scan` remains available without that privilege. A frozen transaction window is a live leaf filter, not a snapshot, so concurrent changes can require a rescan.
+
+`service start` adds durable pending-plan replay, a private SQLite anchor database, explicit finite/continuous limits, pause/resume/stop/status, average scan-byte pacing and a load gate. Known apply failures retain pending work and do not advance the successful cursor. Interrupted application may be replayed or rejected as stale. Nothing installs startup persistence, calls a model automatically or removes user files.
+
+There is still no all-reference allocation reclamation planner, residual-reference rewrite, compression cost optimizer, filesystem event monitor or claim of upstream bees parity. Host root policy limits MCP paths; filesystem-wide allocation metadata requires separate `--enable-inventory`, and mutation requires separate `--enable-apply`. These policies are not a general process sandbox. Keep plans local and make mutation decisions within explicit authorization.

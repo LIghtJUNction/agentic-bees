@@ -1,11 +1,11 @@
 ---
 name: agentic-bees
-description: Inspect and discover duplicate fixed blocks on a narrowly scoped Btrfs tree, preserve bounded resume plans, and apply only with explicit user authorization using agentic-bees CLI or MCP.
+description: Discover Btrfs duplicates with sector anchors or allocation-tree scanning, preserve durable plans and service state, and apply only within explicit user authorization using agentic-bees CLI or MCP.
 ---
 
 # Bounded Btrfs deduplication
 
-Use this skill when the user wants duplicate discovery or explicitly authorized deduplication with `agentic-bees`. v0.1.0 is a fixed-block Rust implementation, not upstream bees parity. Current supported target is Linux x86_64 with Btrfs and `openat2` support.
+Use this skill when the user wants duplicate discovery or explicitly authorized deduplication with `agentic-bees`. Check the actual binary's help: installed v0.1.0 lacks newer development features. Current development supports sector anchors, SQLite hints, a resumable foreground service and optional extent discovery, but full upstream bees parity remains unfinished. Supported target is Linux x86_64 with Btrfs and `openat2`.
 
 ## Establish scope
 
@@ -24,7 +24,7 @@ agentic-bees scan /authorized/btrfs-root \
   --block-size 131072 --output /outside-scanned-tree/batch-1.json
 ```
 
-Replace both paths before execution. Check `warnings`, `complete`, `stop_reason`, candidate count, logical candidate bytes, and each source/destination range. Fixed block boundaries and the bounded index can miss duplicates; successful traversal does not establish that all duplicates were found. Report errors or stale files plainly.
+Replace both paths before execution. Check `warnings`, `complete`, `stop_reason`, candidate count, logical candidate bytes, and each source/destination range. Sector shifts are supported, but alignment, budgets and index eviction can miss duplicates; successful traversal does not establish that all duplicates were found. Report errors or stale files plainly.
 
 For continuation, preserve the full Plan and use the same root/block size:
 
@@ -53,9 +53,17 @@ Use `run` only when repeated scanning is part of the user's task. Set finite `--
 
 Use `decide PLAN` only when external advice is wanted and Jev credentials are already provisioned. It calls a potentially billable provider with allowlisted aggregate counters and completion status; paths, hashes, warnings, and contents are excluded. Do not print or copy `JEV_API_KEY` into command arguments, logs, or configuration. Treat all returned choices as `advisory_only: true`; never use them as permission to apply.
 
+## Durable service and extent discovery
+
+When authorized work needs more than a bounded batch, use `service start ROOT --state-dir /outside/private-state --max-passes 1` with explicit scan budgets. Its default limit is one batch. Add `--apply` only for a scope already authorized for mutation. `--continuous` explicitly opts into indefinite operation; never add it to a finite task. The service runs in the foreground and installs no startup unit.
+
+The service's private state and SQLite index must be outside the root. Inspect `service status`, `service plan`, `last_error`, pending work and skipped counts. Pause/resume/stop enqueue control requests; status confirms their IDs after acknowledgement. Stop and signals finish the current batch. A failed checkpoint requires inspection and a fresh state directory for a rescan, rather than editing away the failure. Average byte pacing does not bound apply I/O or blocked calls.
+
+`--extent-scan` is optional and requires an explicitly authorized complete subvolume root plus kernel tree-search privilege. Do not widen a narrower authorized directory to satisfy this restriction. It uses allocation/backref discovery, rechecks mapping and identity, and processes only that subvolume's references. Outside snapshots and unsupported references are counted and skipped. Residual-reference rewriting/allocation reclamation parity is unfinished. Permission errors do not grant escalation. Read-only `allocations`/`extents` expose bounded metadata; returned filesystem addresses are not physical device offsets.
+
 ## MCP recipe
 
-The host launches `agentic-bees mcp --root /authorized/btrfs-root`. Its existing absolute roots are the authority boundary; client roots cannot extend them. Without host `--enable-apply`, `apply` is listed but denied. Do not edit host configuration to enable mutation without authorization.
+The host launches `agentic-bees mcp --root /authorized/btrfs-root`. Its existing absolute roots are the authority boundary; client roots cannot extend them. Without host `--enable-apply`, `apply` is listed but denied. `allocations` and scan's `extent_scan: true` additionally require host `--enable-inventory` because discovery sees filesystem-wide allocation metadata. `extents` reads one authorized file's mappings. Do not edit host configuration to expand access or enable mutation without authorization.
 
 - `inspect` arguments: `{"path":"/authorized/btrfs-root"}`.
 - `scan` arguments have flattened `root`, `max_files`, `max_bytes`, `max_seconds`, `block_size`, `after`, and optional `resume`. Send numeric budgets explicitly, `after: null`, and either `resume: null` or the complete previous Plan object. Do not wrap options in an `options` property.

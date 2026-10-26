@@ -36,8 +36,15 @@ use crate::engine::{self, Plan, ScanOptions};
 /// Requires a Tokio runtime. This function installs no global logger and prints
 /// no banners. Startup/transport failures are returned for the host to report on
 /// stderr; tool failures are returned over MCP and diagnosed on stderr.
-pub async fn serve(roots: Vec<PathBuf>, enable_apply: bool) -> anyhow::Result<()> {
-    let server = BeesServer::new(roots, enable_apply)?;
+pub async fn serve(
+    roots: Vec<PathBuf>,
+    enable_apply: bool,
+    enable_inventory: bool,
+) -> anyhow::Result<()> {
+    let mut server = BeesServer::new(roots, enable_apply)?;
+    Arc::get_mut(&mut server.authorization)
+        .expect("unshared policy")
+        .enable_inventory = enable_inventory;
     let running = server
         .serve(rmcp::transport::stdio())
         .await
@@ -86,8 +93,88 @@ struct ApplyArguments {
     plan: Plan,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AllocationArguments {
+    path: PathBuf,
+    #[serde(default)]
+    cursor: Option<crate::btrfs::SearchCursor>,
+    transactions: crate::btrfs::TransactionWindow,
+    limits: crate::btrfs::SearchLimits,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExtentArguments {
+    path: PathBuf,
+    #[serde(default)]
+    cursor: Option<crate::btrfs::SearchCursor>,
+    limits: crate::btrfs::SearchLimits,
+}
+
 #[tool_router]
 impl BeesServer {
+    #[tool(
+        name = "allocations",
+        description = "Read a bounded filesystem allocation-tree inventory using TREE_SEARCH_V2. Requires kernel permission. The authorized path selects a filesystem; results contain filesystem-wide addresses and counters, not file contents or paths. Does not authorize mutation. Resume with next_cursor and the same transaction window.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn allocations(
+        &self,
+        Parameters(args): Parameters<AllocationArguments>,
+    ) -> CallToolResult {
+        let authorization = Arc::clone(&self.authorization);
+        run_engine(move || {
+            let path = authorization.path(&args.path)?;
+            let file = std::fs::File::open(path)?;
+            anyhow::ensure!(
+                authorization.enable_inventory,
+                "filesystem inventory is disabled: host must launch with --enable-inventory"
+            );
+            let batch = crate::btrfs::allocation_batch(
+                &file,
+                args.cursor.as_ref(),
+                args.transactions,
+                args.limits,
+            )?;
+            Ok(serde_json::to_value(batch)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "extents",
+        description = "Read file extent items for one host-authorized file, reporting allocation identity, compression and reference offsets. Requires kernel TREE_SEARCH_V2 permission. Does not deduplicate or change data.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn extents(&self, Parameters(args): Parameters<ExtentArguments>) -> CallToolResult {
+        let authorization = Arc::clone(&self.authorization);
+        run_engine(move || {
+            use std::os::unix::fs::MetadataExt;
+            let path = authorization.path(&args.path)?;
+            let file = std::fs::File::open(path)?;
+            let root_id = crate::btrfs::root_id(&file)?;
+            let batch = crate::btrfs::file_extent_batch(
+                &file,
+                root_id,
+                file.metadata()?.ino(),
+                args.cursor.as_ref(),
+                crate::btrfs::TransactionWindow::ALL,
+                args.limits,
+            )?;
+            Ok(serde_json::to_value(batch)?)
+        })
+        .await
+    }
+
     #[tool(
         name = "inspect",
         description = "Read filesystem information for an existing absolute path inside a host-authorized root. Does not deduplicate or modify files.",
@@ -123,6 +210,10 @@ impl BeesServer {
                 mut resume,
             } = args;
             options.root = authorization.directory(&options.root)?;
+            anyhow::ensure!(
+                !options.extent_scan || authorization.enable_inventory,
+                "extent scanning requires host --enable-inventory"
+            );
             if let Some(after) = &mut options.after {
                 *after = authorization.path(after)?;
                 anyhow::ensure!(
@@ -132,7 +223,7 @@ impl BeesServer {
             }
             let mut plan = if let Some(previous) = &mut resume {
                 authorization
-                    .plan(previous)
+                    .resume_plan(previous)
                     .context("authorize resumed scan plan")?;
                 anyhow::ensure!(
                     previous.root == options.root,
@@ -215,6 +306,7 @@ async fn run_engine(
 struct Authorization {
     roots: Vec<PathBuf>,
     enable_apply: bool,
+    enable_inventory: bool,
 }
 
 impl Authorization {
@@ -238,6 +330,7 @@ impl Authorization {
         Ok(Self {
             roots: canonical_roots,
             enable_apply,
+            enable_inventory: false,
         })
     }
 
@@ -274,8 +367,78 @@ impl Authorization {
         Ok(canonical)
     }
 
+    fn resume_hint(&self, path: &Path, root: &Path) -> anyhow::Result<()> {
+        use std::path::Component;
+        anyhow::ensure!(
+            path.is_absolute() && self.roots.iter().any(|allowed| path.starts_with(allowed)),
+            "resume hint is outside the allowed roots"
+        );
+        anyhow::ensure!(path.starts_with(root), "resume hint outside scan root");
+        let mut prefix = PathBuf::new();
+        for component in path.components() {
+            anyhow::ensure!(
+                !matches!(component, Component::ParentDir | Component::CurDir),
+                "invalid resume hint component"
+            );
+            prefix.push(component);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(metadata) => anyhow::ensure!(
+                    !metadata.file_type().is_symlink(),
+                    "resume hints must not contain symlinks"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_plan(&self, plan: &mut Plan) -> anyhow::Result<()> {
+        plan.root = self.directory(&plan.root)?;
+        for path in plan.next_after.iter().chain(plan.resume_file.iter()) {
+            self.resume_hint(path, &plan.root)?;
+        }
+        for entry in &plan.index {
+            self.resume_hint(&entry.range.path, &plan.root)?;
+        }
+        for candidate in &plan.candidates {
+            self.resume_hint(&candidate.source.path, &plan.root)?;
+            self.resume_hint(&candidate.destination.path, &plan.root)?;
+        }
+        self.extent_paths(plan)?;
+        // Previous candidates are not consumed by continuation; stale hints are revalidated by the engine.
+        plan.candidates.clear();
+        Ok(())
+    }
+
+    fn extent_paths(&self, plan: &Plan) -> anyhow::Result<()> {
+        if let Some(state) = &plan.extent_state {
+            anyhow::ensure!(
+                self.enable_inventory,
+                "extent state requires host --enable-inventory"
+            );
+            if let Some(root) = &state.root_path {
+                anyhow::ensure!(root == &plan.root, "extent state root changed");
+            }
+            anyhow::ensure!(
+                state.tasks.len() <= 4096 && state.allocations.len() <= 32,
+                "extent queue exceeds bounds"
+            );
+            for task in &state.tasks {
+                self.resume_hint(&task.path, &plan.root)?;
+                anyhow::ensure!(
+                    task.scope_path == plan.root
+                        && task.path == plan.root.join(&task.relative_path),
+                    "extent task root changed"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn plan(&self, plan: &mut Plan) -> anyhow::Result<()> {
         plan.root = self.directory(&plan.root).context("authorize plan root")?;
+        self.extent_paths(plan)?;
         if let Some(after) = &mut plan.next_after {
             *after = self.path(after).context("authorize plan next_after")?;
             anyhow::ensure!(
@@ -343,6 +506,29 @@ mod tests {
             std::fs::write(&path, b"test").unwrap();
             path
         }
+    }
+
+    #[test]
+    fn deleted_resume_hints_preserve_scope_and_reject_symlinks() {
+        let f = Fixture::new();
+        let missing = f.root.join("removed/file");
+        assert!(f.policy.resume_hint(&missing, &f.root).is_ok());
+        assert!(
+            f.policy
+                .resume_hint(&f.outside.join("missing"), &f.root)
+                .is_err()
+        );
+        assert!(
+            f.policy
+                .resume_hint(&f.root.join("../allowed/file"), &f.root)
+                .is_err()
+        );
+        std::os::unix::fs::symlink(&f.outside, f.root.join("link")).unwrap();
+        assert!(
+            f.policy
+                .resume_hint(&f.root.join("link/missing"), &f.root)
+                .is_err()
+        );
     }
 
     #[test]
@@ -709,12 +895,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inventory_requires_separate_host_permission() {
+        let f = Fixture::new();
+        let server = BeesServer::new(vec![f.root.clone()], true).unwrap();
+        let result = server
+            .allocations(Parameters(AllocationArguments {
+                path: f.root,
+                cursor: None,
+                transactions: crate::btrfs::TransactionWindow::ALL,
+                limits: Default::default(),
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            serde_json::to_string(&result)
+                .unwrap()
+                .contains("inventory is disabled")
+        );
+    }
+
     #[test]
     fn tools_advertise_mutation_and_object_schemas() {
         let f = Fixture::new();
         let server = BeesServer::new(vec![f.root], false).unwrap();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         for tool in tools {
             let annotations = tool.annotations.as_ref().unwrap();
             assert_eq!(annotations.read_only_hint, Some(tool.name != "apply"));

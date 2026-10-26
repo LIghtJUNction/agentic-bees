@@ -31,6 +31,9 @@ pub struct ScanOptions {
     pub max_seconds: u64,
     pub block_size: u64,
     pub after: Option<PathBuf>,
+    /// Use allocation-tree discovery; requires privilege and a subvolume-root scope.
+    #[serde(default)]
+    pub extent_scan: bool,
 }
 
 #[cfg(test)]
@@ -43,6 +46,7 @@ impl ScanOptions {
             max_seconds: 30,
             block_size: 128 * 1024,
             after: None,
+            extent_scan: false,
         }
     }
 }
@@ -60,7 +64,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn read(file: &File) -> Result<Self> {
+    pub(crate) fn read(file: &File) -> Result<Self> {
         let m = file.metadata()?;
         ensure!(m.is_file(), "not a regular file");
         Ok(Self {
@@ -122,9 +126,13 @@ pub struct Plan {
     pub resume_offset: u64,
     #[serde(default)]
     pub resume_identity: Option<Identity>,
+    #[serde(default)]
+    pub extent_state: Option<crate::extent::ExtentState>,
+    #[serde(default)]
+    pub persistent_index_entries: u64,
 }
 
-fn directory(path: &Path) -> Result<File> {
+pub(crate) fn directory(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -132,7 +140,12 @@ fn directory(path: &Path) -> Result<File> {
 }
 
 // openat2 pins resolution beneath the root, including every intermediate component.
-fn open_beneath(root: &File, relative: &Path, writable: bool, is_dir: bool) -> Result<File> {
+pub(crate) fn open_beneath(
+    root: &File,
+    relative: &Path,
+    writable: bool,
+    is_dir: bool,
+) -> Result<File> {
     ensure!(!relative.is_absolute(), "expected a relative path");
     let name = if relative.as_os_str().is_empty() {
         Path::new(".")
@@ -201,12 +214,87 @@ pub fn inspect(path: &Path) -> Result<Value> {
     }))
 }
 
-fn hash_range(file: &mut File, offset: u64, length: u64) -> Result<String> {
+fn read_range(file: &mut File, offset: u64, length: u64) -> Result<Vec<u8>> {
     ensure!(length > 0 && length <= MAX_BLOCK, "invalid range length");
     file.seek(SeekFrom::Start(offset))?;
     let mut buffer = vec![0; length as usize];
     file.read_exact(&mut buffer)?;
-    Ok(blake3::hash(&buffer).to_hex().to_string())
+    Ok(buffer)
+}
+
+fn hash_range(file: &mut File, offset: u64, length: u64) -> Result<String> {
+    Ok(blake3::hash(&read_range(file, offset, length)?)
+        .to_hex()
+        .to_string())
+}
+
+fn nonoverlapping(source: &FileRange, destination: &FileRange, length: u64) -> bool {
+    source.identity.device != destination.identity.device
+        || source.identity.inode != destination.identity.inode
+        || source
+            .offset
+            .checked_add(length)
+            .is_some_and(|end| end <= destination.offset)
+        || destination
+            .offset
+            .checked_add(length)
+            .is_some_and(|end| end <= source.offset)
+}
+
+fn verified_source(root: &File, root_path: &Path, range: &FileRange, bytes: &[u8]) -> bool {
+    let check = || -> Result<bool> {
+        let mut file = open_beneath(root, range.path.strip_prefix(root_path)?, false, false)?;
+        if Identity::read(&file)? != range.identity {
+            return Ok(false);
+        }
+        let equal = read_range(&mut file, range.offset, bytes.len() as u64)? == bytes;
+        Ok(equal && Identity::read(&file)? == range.identity)
+    };
+    check().unwrap_or(false)
+}
+
+fn append_match(
+    candidates: &mut Vec<Candidate>,
+    hasher: &mut blake3::Hasher,
+    source: FileRange,
+    destination: FileRange,
+    bytes: &[u8],
+    max_length: u64,
+) {
+    let length = bytes.len() as u64;
+    if let Some(previous) = candidates.last_mut() {
+        let combined = previous.length + length;
+        if previous.source.path == source.path
+            && previous.source.identity == source.identity
+            && previous.destination.path == destination.path
+            && previous.destination.identity == destination.identity
+            && previous.source.offset + previous.length == source.offset
+            && previous.destination.offset + previous.length == destination.offset
+            && combined <= max_length
+            && nonoverlapping(&previous.source, &previous.destination, combined)
+        {
+            hasher.update(bytes);
+            previous.length = combined;
+            previous.blake3 = hasher.finalize().to_hex().to_string();
+            return;
+        }
+    }
+    *hasher = blake3::Hasher::new();
+    hasher.update(bytes);
+    candidates.push(Candidate {
+        source,
+        destination,
+        length,
+        blake3: hasher.finalize().to_hex().to_string(),
+    });
+}
+
+fn cow_data(file: &File) -> Result<bool> {
+    let mut flags: libc::c_long = 0;
+    if unsafe { libc::ioctl(file.as_raw_fd(), 0x8008_6601 as libc::c_ulong, &mut flags) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("FS_IOC_GETFLAGS");
+    }
+    Ok(flags & 0x0080_0000 == 0) // FS_NOCOW_FL
 }
 
 fn warning(plan: &mut Plan, message: String) {
@@ -219,7 +307,28 @@ pub fn scan(options: ScanOptions) -> Result<Plan> {
     scan_continue(options, None)
 }
 
-pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result<Plan> {
+pub fn scan_continue(options: ScanOptions, previous: Option<Plan>) -> Result<Plan> {
+    scan_internal(options, previous, None)
+}
+
+pub fn scan_indexed(
+    options: ScanOptions,
+    previous: Option<Plan>,
+    store: &mut crate::index::Store,
+) -> Result<Plan> {
+    store.bind_root(&fs::canonicalize(&options.root)?)?;
+    let result = scan_internal(options, previous, Some(store));
+    store.flush()?;
+    let mut plan = result?;
+    plan.persistent_index_entries = store.count()?;
+    Ok(plan)
+}
+
+fn scan_internal(
+    mut options: ScanOptions,
+    previous: Option<Plan>,
+    mut store: Option<&mut crate::index::Store>,
+) -> Result<Plan> {
     ensure!(
         options.max_files > 0 && options.max_files <= 1_000_000,
         "max_files must be 1..=1000000"
@@ -257,7 +366,17 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
     let mut resume_file = None;
     let mut resume_offset = 0;
     let mut resume_identity = None;
+    let mut extent_state = None;
     if let Some(previous) = previous {
+        ensure!(
+            previous.extent_state.is_some() == options.extent_scan,
+            "resume discovery mode changed"
+        );
+        extent_state = if previous.complete {
+            None
+        } else {
+            previous.extent_state
+        };
         ensure!(
             previous.version == 1
                 && previous.root == root
@@ -279,7 +398,7 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
             );
         }
         ensure!(
-            resume_offset.is_multiple_of(options.block_size),
+            resume_offset.is_multiple_of(sector),
             "unaligned resume offset"
         );
         for entry in previous.index {
@@ -324,8 +443,17 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
         resume_file: None,
         resume_offset: 0,
         resume_identity: None,
+        extent_state: None,
+        persistent_index_entries: 0,
     };
     let start = Instant::now();
+    if options.extent_scan {
+        ensure!(
+            options.after.is_none(),
+            "extent scanning owns its cursor; --after is unsupported"
+        );
+        return scan_extents(&root_file, &options, plan, hashes, extent_state, store);
+    }
     let mut pending = BTreeSet::from([root.clone()]);
     let mut inodes = HashSet::new();
     let mut last = options.after.clone();
@@ -404,11 +532,25 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
         }
         plan.files_examined += 1;
         let identity = Identity::read(&file)?;
+        match cow_data(&file) {
+            Ok(true) => {}
+            Ok(false) => {
+                warning(&mut plan, format!("{}: NOCOW data skipped", path.display()));
+                last = Some(path);
+                continue;
+            }
+            Err(error) => {
+                warning(&mut plan, format!("{}: {error:#}", path.display()));
+                last = Some(path);
+                continue;
+            }
+        }
         if !inodes.insert((identity.device, identity.inode)) {
             last = Some(path);
             continue;
         }
         let candidate_start = plan.candidates.len();
+        let mut match_hasher = blake3::Hasher::new();
         let mut inserted = vec![];
         let mut offset =
             if resume_file.as_ref() == Some(&path) && resume_identity.as_ref() == Some(&identity) {
@@ -417,7 +559,7 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
                 0
             };
         while offset < identity.size {
-            let length = options.block_size.min(identity.size - offset);
+            let length = sector.min(identity.size - offset);
             if start.elapsed() >= Duration::from_secs(options.max_seconds)
                 || plan.candidates.len() >= MAX_CANDIDATES
                 || length > options.max_bytes - plan.bytes_hashed
@@ -437,8 +579,8 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
                 plan.resume_identity = Some(identity);
                 return Ok(finish_index(plan, hashes));
             }
-            let hash = match hash_range(&mut file, offset, length) {
-                Ok(hash) => hash,
+            let buffer = match read_range(&mut file, offset, length) {
+                Ok(buffer) => buffer,
                 Err(e) => {
                     warning(&mut plan, format!("{}: {e:#}", path.display()));
                     break;
@@ -452,32 +594,15 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
                     offset,
                     identity: identity.clone(),
                 };
-                let key = (hash.clone(), length);
-                let source = hashes.get(&key).cloned().filter(|source| {
-                    source
-                        .path
-                        .strip_prefix(&root)
-                        .ok()
-                        .and_then(|relative| open_beneath(&root_file, relative, false, false).ok())
-                        .and_then(|file| Identity::read(&file).ok())
-                        .is_some_and(|current| current == source.identity)
-                });
-                if let Some(source) = source {
-                    if source.identity.inode != identity.inode
-                        || source.identity.device != identity.device
-                    {
-                        plan.candidates.push(Candidate {
-                            source,
-                            destination: range,
-                            length,
-                            blake3: hash,
-                        });
-                    }
-                } else {
-                    if hashes.len() >= MAX_CANDIDATES {
-                        hashes.pop_first();
-                    }
-                    hashes.insert(key.clone(), range);
+                if let Some(key) = match_anchor(
+                    &root_file,
+                    &mut plan,
+                    &mut hashes,
+                    store.as_deref_mut(),
+                    &mut match_hasher,
+                    range,
+                    &buffer,
+                )? {
                     inserted.push(key);
                 }
             }
@@ -501,6 +626,155 @@ pub fn scan_continue(mut options: ScanOptions, previous: Option<Plan>) -> Result
     if !plan.complete {
         plan.next_after = last;
     }
+    Ok(finish_index(plan, hashes))
+}
+
+fn match_anchor(
+    root: &File,
+    plan: &mut Plan,
+    hashes: &mut BTreeMap<(String, u64), FileRange>,
+    store: Option<&mut crate::index::Store>,
+    hasher: &mut blake3::Hasher,
+    range: FileRange,
+    buffer: &[u8],
+) -> Result<Option<(String, u64)>> {
+    let length = buffer.len() as u64;
+    let key = (blake3::hash(buffer).to_hex().to_string(), length);
+    let mut source = hashes.get(&key).cloned().filter(|source| {
+        nonoverlapping(source, &range, length) && verified_source(root, &plan.root, source, buffer)
+    });
+    let mut store = store;
+    if source.is_none()
+        && let Some(index) = store.as_deref_mut()
+        && let Some(hint) = index.get(&key.0, length)?
+    {
+        if nonoverlapping(&hint, &range, length) && verified_source(root, &plan.root, &hint, buffer)
+        {
+            source = Some(hint);
+        } else {
+            index.remove(&key.0, length)?;
+        }
+    }
+    let continuation = plan.candidates.last().and_then(|previous| {
+        if previous.destination.path != range.path
+            || previous.destination.offset + previous.length != range.offset
+            || previous.length + length > plan.block_size
+        {
+            return None;
+        }
+        let mut next = previous.source.clone();
+        next.offset += previous.length;
+        let combined = previous.length + length;
+        (next
+            .offset
+            .checked_add(length)
+            .is_some_and(|end| end <= next.identity.size)
+            && nonoverlapping(&previous.source, &previous.destination, combined)
+            && verified_source(root, &plan.root, &next, buffer))
+        .then_some(next)
+    });
+    if let Some(source) = continuation.or(source) {
+        append_match(
+            &mut plan.candidates,
+            hasher,
+            source,
+            range,
+            buffer,
+            plan.block_size,
+        );
+        Ok(None)
+    } else {
+        if hashes.len() >= MAX_CANDIDATES {
+            hashes.pop_first();
+        }
+        if let Some(index) = store {
+            index.insert(&key.0, length, &range)?;
+        }
+        hashes.insert(key.clone(), range);
+        Ok(Some(key))
+    }
+}
+
+fn scan_extents(
+    root: &File,
+    options: &ScanOptions,
+    mut plan: Plan,
+    mut hashes: BTreeMap<(String, u64), FileRange>,
+    state: Option<crate::extent::ExtentState>,
+    mut store: Option<&mut crate::index::Store>,
+) -> Result<Plan> {
+    let mut state = match state {
+        Some(state) => state,
+        None => crate::extent::begin(root)?,
+    };
+    let sector = statfs(root)?.f_bsize as u64;
+    let start = Instant::now();
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        if plan.files_examined >= options.max_files
+            || plan.bytes_hashed >= options.max_bytes
+            || plan.entries_examined >= options.max_files.saturating_mul(16).max(4096)
+            || plan.candidates.len() >= MAX_CANDIDATES
+            || start.elapsed() >= Duration::from_secs(options.max_seconds)
+        {
+            plan.complete = false;
+            plan.stop_reason = "extent_batch_budget".into();
+            break;
+        }
+        plan.entries_examined += 1;
+        let mut task = match crate::extent::next_task(root, &plan.root, &mut state)? {
+            crate::extent::Discovery::Complete => break,
+            crate::extent::Discovery::More => continue,
+            crate::extent::Discovery::Task(task) => *task,
+        };
+        crate::extent::validate(root, &task)?;
+        let mut file = open_beneath(root, task.path.strip_prefix(&plan.root)?, false, false)?;
+        if !cow_data(&file)? {
+            warning(
+                &mut plan,
+                format!("{}: NOCOW extent skipped", task.path.display()),
+            );
+            continue;
+        }
+        plan.files_examined += 1;
+        let candidate_start = plan.candidates.len();
+        while task.length >= sector {
+            if plan.bytes_hashed + sector > options.max_bytes
+                || plan.candidates.len() >= MAX_CANDIDATES
+                || start.elapsed() >= Duration::from_secs(options.max_seconds)
+            {
+                crate::extent::validate(root, &task)?;
+                state.tasks.push_front(task);
+                plan.complete = false;
+                plan.stop_reason = "extent_range_budget".into();
+                plan.extent_state = Some(state);
+                return Ok(finish_index(plan, hashes));
+            }
+            let bytes = read_range(&mut file, task.offset, sector)?;
+            plan.bytes_hashed += sector;
+            let range = FileRange {
+                path: task.path.clone(),
+                offset: task.offset,
+                identity: task.identity.clone(),
+            };
+            match_anchor(
+                root,
+                &mut plan,
+                &mut hashes,
+                store.as_deref_mut(),
+                &mut hasher,
+                range,
+                &bytes,
+            )?;
+            task.offset += sector;
+            task.length -= sector;
+        }
+        if Identity::read(&file)? != task.identity {
+            plan.candidates.truncate(candidate_start);
+            bail!("file changed during extent scan; checkpoint was not advanced");
+        }
+    }
+    plan.extent_state = Some(state);
     Ok(finish_index(plan, hashes))
 }
 
@@ -537,6 +811,14 @@ struct DedupeRange {
     reserved1: u16,
     reserved2: u32,
     info: DedupeInfo,
+}
+
+pub fn refresh_after_apply(plan: &mut Plan) -> Result<()> {
+    if let Some(state) = &mut plan.extent_state {
+        let root = directory(&plan.root)?;
+        crate::extent::refresh_after_apply(&root, state)?;
+    }
+    Ok(())
 }
 
 pub fn apply(plan: &Plan) -> Result<Value> {
@@ -605,6 +887,10 @@ fn apply_one(
     let source_id = Identity::read(&source)?;
     let destination_id = Identity::read(&destination)?;
     ensure!(
+        cow_data(&source)? && cow_data(&destination)?,
+        "NOCOW ranges cannot be deduplicated"
+    );
+    ensure!(
         source_id == candidate.source.identity && destination_id == candidate.destination.identity,
         "stale plan: file identity changed; rescan"
     );
@@ -613,8 +899,8 @@ fn apply_one(
         "ranges must be on the same device/subvolume"
     );
     ensure!(
-        source_id.inode != destination_id.inode,
-        "same inode is not a deduplication candidate"
+        nonoverlapping(&candidate.source, &candidate.destination, candidate.length),
+        "same-inode ranges must not overlap"
     );
     for (range, identity) in [
         (&candidate.source, &source_id),
@@ -636,6 +922,10 @@ fn apply_one(
                 candidate.length
             )? == candidate.blake3,
         "content changed; rescan"
+    );
+    ensure!(
+        Identity::read(&source)? == source_id && Identity::read(&destination)? == destination_id,
+        "file changed during content validation; rescan"
     );
     let mut processed = 0;
     while processed < candidate.length {
@@ -704,6 +994,62 @@ mod tests {
         assert!(open_beneath(&root, Path::new("file"), false, false).is_ok());
         assert!(open_beneath(&root, Path::new("link"), false, false).is_err());
         assert!(open_beneath(&root, Path::new("../outside"), false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn matching_coalesces_verified_contiguous_anchors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data");
+        let contents: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        File::create(&path)?.write_all(&contents)?;
+        let identity = Identity::read(&File::open(&path)?)?;
+        let root = directory(dir.path())?;
+        let range = FileRange {
+            path,
+            offset: 0,
+            identity,
+        };
+        assert!(verified_source(
+            &root,
+            dir.path(),
+            &range,
+            &contents[..4096]
+        ));
+        assert!(!verified_source(&root, dir.path(), &range, &[0; 4096]));
+        let mut candidates = vec![];
+        let mut hasher = blake3::Hasher::new();
+        let mut destination = range.clone();
+        destination.identity.inode += 1;
+        append_match(
+            &mut candidates,
+            &mut hasher,
+            range.clone(),
+            destination.clone(),
+            &contents[..4096],
+            8192,
+        );
+        let mut next_source = range.clone();
+        next_source.offset = 4096;
+        destination.offset = 4096;
+        append_match(
+            &mut candidates,
+            &mut hasher,
+            next_source,
+            destination,
+            &contents[4096..],
+            8192,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].length, 8192);
+        assert_eq!(
+            candidates[0].blake3,
+            blake3::hash(&contents).to_hex().to_string()
+        );
+        let mut adjacent = range.clone();
+        adjacent.offset = 4096;
+        assert!(nonoverlapping(&range, &adjacent, 4096));
+        assert!(!nonoverlapping(&range, &adjacent, 8192));
         Ok(())
     }
 
