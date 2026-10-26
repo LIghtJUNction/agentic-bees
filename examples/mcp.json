@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agentic-bees": {
+      "command": "/usr/bin/agentic-bees",
+      "args": [
+        "mcp",
+        "--root",
+        "/srv/dedupe-data"
+      ]
+    }
+  }
+}

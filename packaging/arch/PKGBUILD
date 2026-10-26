@@ -1,0 +1,46 @@
+# Local-checkout recipe: run makepkg in this repository's packaging/arch.
+# Populate the Cargo cache with `cargo fetch --locked` from the repo first.
+# This recipe deliberately has no remote source archive.
+pkgname=agentic-bees
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Bounded agent-directed Btrfs deduplication with CLI and stdio MCP'
+arch=('x86_64')
+url='https://github.com/LIghtJUNction/agentic-bees'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs')
+makedepends=('rust' 'cargo')
+conflicts=('bees')
+options=('!lto')
+source=()
+sha256sums=()
+
+build() {
+  cargo build --release --offline --locked \
+    --manifest-path "$startdir/../../Cargo.toml" \
+    --target-dir "$startdir/../../target"
+}
+
+check() {
+  cargo test --offline --locked \
+    --manifest-path "$startdir/../../Cargo.toml" \
+    --target-dir "$startdir/../../target"
+}
+
+package() {
+  local repo="$startdir/../.."
+  install -Dm755 "$repo/target/release/agentic-bees" \
+    "$pkgdir/usr/bin/agentic-bees"
+  install -Dm644 "$repo/COPYING" \
+    "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+  install -Dm644 "$repo/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$repo/docs/agentic-bees.md" \
+    "$pkgdir/usr/share/doc/$pkgname/agentic-bees.md"
+  install -Dm644 "$repo/docs/upstream-bees-README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/upstream-bees-README.md"
+  install -Dm644 "$repo/skills/agentic-bees/SKILL.md" \
+    "$pkgdir/usr/share/agentic-bees/skills/agentic-bees/SKILL.md"
+  install -Dm644 "$repo/examples/mcp.json" \
+    "$pkgdir/usr/share/doc/$pkgname/examples/mcp.json"
+}
