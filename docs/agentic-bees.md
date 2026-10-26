@@ -98,7 +98,7 @@ Run rejects `--resume` and `--after`; continuation comes from `--state`. Without
 agentic-bees decide "$state_dir/batch-1.json"
 ```
 
-This command calls `POST https://api.typesafe.ai/v1/systemone` by default and can incur provider usage charges. `JEV_MODEL` defaults to `jev-latest`; `JEV_BASE_URL` defaults to `https://api.typesafe.ai/v1`. Custom endpoints require HTTPS; HTTP is allowed only for loopback testing. Credentials in URLs, query strings, fragments, and redirects are rejected. Connect timeout is 5 seconds, request timeout is 15 seconds, and responses are capped at 64 KiB.
+This command calls `POST https://api.typesafe.ai/v1/systemone` by default and can incur provider usage charges. `JEV_MODEL` defaults to `jev-latest`; `JEV_BASE_URL` defaults to `https://api.typesafe.ai/v1`. Custom endpoints require HTTPS; HTTP is allowed only for loopback gateways and local testing. Credentials in URLs, query strings, fragments, and redirects are rejected. Connect timeout is 5 seconds, request timeout is 15 seconds, and responses are capped at 64 KiB.
 
 Only a fresh allowlist of numeric counters and the boolean completion flag is sent. Candidate count/bytes and warning count are derived locally from the Plan. Paths, hashes, file identities, warning text, arbitrary strings, and file contents are excluded. The validated reply has exactly this result shape:
 
@@ -112,6 +112,37 @@ Only a fresh allowlist of numeric counters and the boolean completion flag is se
 ```
 
 The only choices are `scan_more`, `apply_plan`, and `stop`. `apply_plan` is rejected for an empty candidate batch. The recommendation never authorizes execution, changes MCP permissions, or feeds an automatic apply loop. No Jev MCP tool is exposed in v0.1.0.
+
+#### Using a local Magpie gateway
+
+When Magpie already has a `typesafe` provider with the `jev-latest` model, configure the client with:
+
+```sh
+export JEV_BASE_URL='http://127.0.0.1:3425/v1'
+export JEV_MODEL='typesafe/jev-latest'
+export JEV_API_KEY='magpie'
+```
+
+The client appends `/systemone` to the base URL. Magpie routes the provider-prefixed model to `typesafe` and forwards `jev-latest` using its internally managed provider credentials. The `magpie` token is a nonsecret placeholder for direct loopback access; it is not a TypeSafe API key. This example assumes the gateway is running locally at its default port. It does not configure access through a proxy or from another computer.
+
+To keep these defaults locally, save the following in `~/.config/agentic-bees/jev.env`:
+
+```sh
+# Explicit environment values take precedence over these defaults.
+export JEV_BASE_URL="${JEV_BASE_URL:-http://127.0.0.1:3425/v1}"
+export JEV_MODEL="${JEV_MODEL:-typesafe/jev-latest}"
+export JEV_API_KEY="${JEV_API_KEY:-magpie}"
+```
+
+Load it in the shell that will launch the CLI:
+
+```sh
+source "$HOME/.config/agentic-bees/jev.env"
+```
+
+The binary reads process environment variables; it does not load this file itself. Sourcing affects that shell and subsequently launched children, not already running parent processes. For direct TypeSafe access instead, explicitly set all three variables to the direct endpoint, unprefixed model, and your securely provisioned provider key before loading these defaults.
+
+Setting or loading these variables sends no request. Only an explicit `decide PLAN` call requests advice, and the provider can charge for it even through Magpie. `inspect`, `scan`, `apply`, `run`, and MCP do not call Jev. Advice remains optional and never authorizes application.
 
 ## MCP stdio integration
 

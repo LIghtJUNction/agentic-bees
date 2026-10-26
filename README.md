@@ -59,6 +59,16 @@ This command only discovers. Adding `--apply` explicitly authorizes application 
 
 `agentic-bees decide PLAN.json` asks Jev for a next-step recommendation. Set `JEV_API_KEY` in the process environment; `JEV_MODEL` defaults to `jev-latest` and `JEV_BASE_URL` to `https://api.typesafe.ai/v1`. Only allowlisted counters and a completion flag leave the machine: paths, hashes, warning text, and file contents are excluded. This is an external API request and may incur provider charges. The result is always `advisory_only: true` and cannot authorize execution.
 
+To use an existing local Magpie gateway with its `typesafe` provider and `jev-latest` model:
+
+```sh
+export JEV_BASE_URL='http://127.0.0.1:3425/v1'
+export JEV_MODEL='typesafe/jev-latest'
+export JEV_API_KEY='magpie'
+```
+
+`magpie` is a nonsecret placeholder accepted by the direct loopback gateway; Magpie manages the real provider credentials. `decide` uses the native `/v1/systemone` route and can still incur provider charges through the gateway. These variables alone send no requests; `inspect`, `scan`, `apply`, `run`, and MCP do not call Jev. See [the guide](docs/agentic-bees.md#using-a-local-magpie-gateway) for persistent shell configuration.
+
 The stdio MCP server exposes `inspect`, `scan`, and `apply`:
 
 ```sh
