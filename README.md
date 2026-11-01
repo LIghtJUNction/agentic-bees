@@ -1,8 +1,9 @@
 # agentic-bees
 
-The Rust implementation discovers matching filesystem-sector anchors, coalesces adjacent matches, returns a reviewable JSON plan, and applies that plan through an explicit CLI action or a separately enabled MCP tool. The current development tree adds a persistent SQLite anchor index, a resumable foreground service, and allocation-tree discovery for an explicitly authorized complete Btrfs subvolume.
+An AI agent can use `agentic-bees` to inspect Btrfs storage, choose bounded scans, review matches, and apply deduplication within an authorized scope. The Rust CLI finds matching filesystem-sector anchors and produces reviewable JSON plans; the kernel verifies deduplication. No background service, resident hash database, or external model API is required for this workflow.
 
-The current development tree does **not yet** have full feature parity with upstream [bees](https://github.com/Zygo/bees). Allocation discovery, compression metadata and service control do not establish upstream's allocation reclamation behavior: residual-reference rewriting and cost-based allocation transformations remain unfinished. The retained C++ implementation and its [original README](docs/upstream-bees-README.md) describe upstream behavior, not guarantees of the Rust binary.
+> [!WARNING]
+> This project does **not** yet have full feature parity with upstream [bees](https://github.com/Zygo/bees): residual-reference rewriting and cost-based allocation transformations remain unfinished. The historical [upstream README](docs/upstream-bees-README.md) describes a different implementation; upstream C++ source is not included.
 
 ## Build
 
@@ -14,6 +15,10 @@ cargo build --locked --release
 ```
 
 The binary uses the kernel deduplication ioctl; it does not require the upstream bees executable. Start with ordinary user permissions. Reading source files and writing destination files must be permitted; a permission failure is a reason to review access, not to automatically rerun as root.
+
+## Agent-directed operation
+
+Install or load the [agent skill](skills/agentic-bees/SKILL.md) in your assistant, then ask it to inspect and deduplicate a specific Btrfs directory. The assistant chooses budgets, interprets each batch, and decides whether to continue; the binary itself does not run an AI model. Each scan process exits. A private saved plan retains a bounded index and cursor between invocations; an optional SQLite index stores additional hints on disk. Clean up temporary state after the task. Explicitly authorize mutation, not just discovery.
 
 ## Inspect, scan, review, apply
 

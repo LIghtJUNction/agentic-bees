@@ -1,6 +1,6 @@
 # agentic-bees development guide
 
-The Rust development tree adds sector-anchor matching, a persistent SQLite index, a resumable foreground service and optional allocation-tree discovery. The retained upstream C++ code and its [original README](upstream-bees-README.md) describe a different implementation. Full upstream parity is still unfinished; in particular there is no residual-reference rewrite/cost optimizer. The installed v0.1.0 package does not automatically gain the development tree's features. See the [README service examples](../README.md#resumable-service-and-allocation-discovery).
+The Rust development tree adds sector-anchor matching, a persistent SQLite index, a resumable foreground service and optional allocation-tree discovery. The historical [upstream README](upstream-bees-README.md) describes a different implementation; its C++ source is not included. Full upstream parity is still unfinished; in particular there is no residual-reference rewrite/cost optimizer. The installed v0.1.0 package does not automatically gain the development tree's features. See the [README service examples](../README.md#resumable-service-and-allocation-discovery).
 
 ## Platform and permissions
 
@@ -37,7 +37,7 @@ Plans and state files, their neighboring lock files, and redirected stdout must 
 | Option | Default | Accepted range or meaning |
 | --- | --- | --- |
 | `--max-files` | `10000` | `1..=1000000`, per invocation; directory entries have a separate budget. |
-| `--max-bytes` | `268435456` (256 MiB) | At least `block_size`, at most `1073741824` (1 GiB), per invocation. |
+| `--max-bytes` | `268435456` (256 MiB) | At least `block_size`, at most `68719476736` (64 GiB), per invocation. Other time, file, entry and candidate budgets may stop a batch sooner. |
 | `--max-seconds` | `30` | `1..=3600`, cooperative elapsed-time budget. |
 | `--block-size` | `131072` (128 KiB) | Maximum coalesced candidate length, `4096..=1048576`, a multiple of 4096 and filesystem sector size. |
 | `--after` | absent | Absolute traversal cursor inside the root; starts a fresh hash index unless a resume Plan is supplied. Prefer `--resume` for continuation. |

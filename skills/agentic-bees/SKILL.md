@@ -1,6 +1,6 @@
 ---
 name: agentic-bees
-description: Discover Btrfs duplicates with sector anchors or allocation-tree scanning, preserve durable plans and service state, and apply only within explicit user authorization using agentic-bees CLI or MCP.
+Use an AI agent to plan and perform bounded, on-demand Btrfs duplicate scans and authorized deduplication with agentic-bees; no resident daemon or external AI API required.
 ---
 
 # Bounded Btrfs deduplication
@@ -14,7 +14,9 @@ Use this skill when the user wants duplicate discovery or explicitly authorized 
 3. Choose plan/output/state storage outside the scanned tree, including its resolved location and any neighboring `.lock` file. Create the parent directory if needed. Do not put a changing plan inside the data being scanned. Plans contain paths, hashes, and metadata; retain them as local private data.
 4. Run `agentic-bees inspect ROOT`. Confirm Btrfs before scanning. Use current user permissions; never prepend unconditional `sudo` or turn permission errors into authority to escalate.
 
-## Discover and review
+## Agent-directed, on-demand workflow
+
+The current assistant is the decision-maker: inspect filesystem capacity, the requested scope and workload, then choose bounded scan budgets and useful subdirectories. Review results after each batch, adapt or stop on errors, competing workload, low value or user limits. Do not pretend the binary runs an autonomous model. Do not launch a daemon or install a timer. An external model API is unnecessary; do not send data to one unless explicitly requested.
 
 Start with one bounded scan; adjust the budgets to the authorized task:
 
@@ -35,7 +37,7 @@ agentic-bees scan /authorized/btrfs-root \
   --output /outside-scanned-tree/batch-2.json
 ```
 
-A resumed batch retains the hash index and cursor but does not accumulate the previous batch's candidates. Preserve any batch needed for later review/application. `--after` alone does not preserve the index or partial-file progress.
+A resumed batch retains the hash index and cursor but does not accumulate the previous batch's candidates. Preserve any batch needed for later review/application. `--after` alone does not preserve the index or partial-file progress. Each scan process exits; bounded hash entries live in the saved private plan between batches, not a resident database. Optional `--index` stores more hints on disk, not persistently in memory; it can grow, so monitor disk usage. Remove task-only plans, locks and temporary indices after completion, once no longer needed for recovery or audit. Report incomplete coverage if stopping before the pass completes.
 
 ## Apply only within authorization
 

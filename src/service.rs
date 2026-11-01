@@ -132,7 +132,7 @@ impl ServiceConfig {
         );
         ensure!(
             self.scan.max_bytes >= self.scan.block_size
-                && self.scan.max_bytes <= 1024 * 1024 * 1024,
+                && self.scan.max_bytes <= crate::engine::MAX_SCAN_BYTES,
             "invalid max_bytes"
         );
         self.scan.root = self

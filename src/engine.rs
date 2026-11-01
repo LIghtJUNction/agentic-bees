@@ -20,6 +20,7 @@ use std::{
 
 const BTRFS_MAGIC: libc::c_long = 0x9123683e;
 const MAX_BLOCK: u64 = 1024 * 1024;
+pub(crate) const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 65_536;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -334,8 +335,8 @@ fn scan_internal(
         "max_files must be 1..=1000000"
     );
     ensure!(
-        options.max_bytes >= options.block_size && options.max_bytes <= 1024 * 1024 * 1024,
-        "max_bytes must be at least block_size and at most 1GiB per invocation"
+        options.max_bytes >= options.block_size && options.max_bytes <= MAX_SCAN_BYTES,
+        "max_bytes must be at least block_size and at most 64GiB per invocation"
     );
     ensure!(
         options.max_seconds > 0 && options.max_seconds <= 3600,
@@ -551,7 +552,7 @@ fn scan_internal(
         }
         let candidate_start = plan.candidates.len();
         let mut match_hasher = blake3::Hasher::new();
-        let mut inserted = vec![];
+        let mut inserted = BTreeSet::new();
         let mut offset =
             if resume_file.as_ref() == Some(&path) && resume_identity.as_ref() == Some(&identity) {
                 resume_offset.min(identity.size)
@@ -603,7 +604,11 @@ fn scan_internal(
                     range,
                     &buffer,
                 )? {
-                    inserted.push(key);
+                    inserted.insert(key);
+                    // Evicted anchors cannot require rollback; bound per-file bookkeeping.
+                    if inserted.len() > MAX_CANDIDATES * 2 {
+                        inserted.retain(|key| hashes.contains_key(key));
+                    }
                 }
             }
             offset += length;
@@ -1051,6 +1056,20 @@ mod tests {
         assert!(nonoverlapping(&range, &adjacent, 4096));
         assert!(!nonoverlapping(&range, &adjacent, 8192));
         Ok(())
+    }
+
+    #[test]
+    fn large_byte_budgets_pass_validation_but_over_limit_is_rejected() {
+        let mut options = ScanOptions::new(PathBuf::from("/definitely-missing-agentic-bees-test"));
+        options.max_bytes = MAX_SCAN_BYTES;
+        let error = scan(options.clone()).expect_err("missing root must fail");
+        assert!(
+            !error.to_string().contains("max_bytes"),
+            "64 GiB should pass budget validation: {error:#}"
+        );
+        options.max_bytes = MAX_SCAN_BYTES + 1;
+        let error = scan(options).expect_err("over-limit byte budget must fail");
+        assert!(error.to_string().contains("max_bytes"));
     }
 
     #[test]
