@@ -1,6 +1,6 @@
 ---
 name: agentic-bees
-Use an AI agent to plan and perform bounded, on-demand Btrfs duplicate scans and authorized deduplication with agentic-bees; no resident daemon or external AI API required.
+description: Use an AI agent to plan and perform bounded, on-demand Btrfs duplicate scans and authorized deduplication with agentic-bees; no resident daemon or external AI API required.
 ---
 
 # Bounded Btrfs deduplication
